@@ -112,7 +112,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
-from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
@@ -1264,9 +1264,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
     _fuse_entry_qkv = False
 
-    def _entry_qkv(
-        self, x: torch.Tensor, residual: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _entry_qkv(self, x: torch.Tensor, residual: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
         """The first local layer receives full tokens, including at a PP boundary."""
         norm, proj = self.input_layernorm, self.self_attn.qkv_proj
         if residual is None:
@@ -1312,11 +1310,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.self_attn.qkv_proj.output_size_per_partition,
             )
             hidden_states = self.self_attn(positions, hidden_states, precomputed_qkv=qkv)
-        elif (
-            not input_is_sequence_parallel
-            and hidden_states.dtype == torch.bfloat16
-            and self._fuse_entry_qkv
-        ):
+        elif not input_is_sequence_parallel and hidden_states.dtype == torch.bfloat16 and self._fuse_entry_qkv:
             qkv, residual = self._entry_qkv(hidden_states, residual)
             hidden_states = self.self_attn(positions, hidden_states, precomputed_qkv=qkv)
         else:
@@ -1416,8 +1410,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         ):
             return
 
-        is_a5 = get_ascend_device_type() == AscendDeviceType.A5
-        if is_a5:
+        supports_mx_norm = get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+        if supports_mx_norm:
             if config.model_config.dtype != torch.bfloat16 or not is_fused_add_norm_quant_enabled(kMxfp8Dynamic):
                 return
             tp = config.parallel_config.tensor_parallel_size
@@ -1425,14 +1419,14 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         elif not callable(getattr(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None)):
             return
 
-        # Only A5 fuses the first local layer, which receives full tokens.
-        start = self.start_layer if is_a5 else self.start_layer + 1
+        # Only the MX path fuses the first local layer, which receives full tokens.
+        start = self.start_layer if supports_mx_norm else self.start_layer + 1
         for index, layer in enumerate(islice(self.layers, start, self.end_layer), start):
             attn = layer.self_attn
             proj = attn.qkv_proj
             if not isinstance(proj, AscendMiniMaxM3QKVParallelLinearWithIndexer):
                 continue
-            if is_a5:
+            if supports_mx_norm:
                 if not _is_w8a8_mxfp8_linear(proj):
                     continue
                 if index == self.start_layer:

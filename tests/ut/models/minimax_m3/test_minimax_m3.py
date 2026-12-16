@@ -669,7 +669,6 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
 
 
 class TestAGMMIntegration(unittest.TestCase):
-    @patch.object(m3, "get_ascend_device_type", new=lambda: m3.AscendDeviceType.A3)
     def test_unsupported_deployment_skips_agmm_layer_checks(self):
         attn = SimpleNamespace(qkv_proj=Mock(spec=m3.AscendMiniMaxM3QKVParallelLinearWithIndexer))
         layer = SimpleNamespace(self_attn=attn, input_layernorm=nn.Identity())
@@ -681,23 +680,33 @@ class TestAGMMIntegration(unittest.TestCase):
         )
         with (
             patch("vllm_ascend.utils.get_ascend_config") as ascend,
-            patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()) as offloader,
+            patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()),
             patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", create=True),
+            patch.object(m3, "get_current_hardware_profile") as profile,
             patch.object(m3, "is_agmm_supported") as supported_proj,
         ):
+            profile.return_value.supports.return_value = False
             ascend.return_value.rl_config.enabled = False
             for obj, attr, value in (
                 (config.parallel_config, "use_sequence_parallel_moe", False),
                 (ascend.return_value.rl_config, "enabled", True),
                 (config, "weight_transfer_config", object()),
                 (config, "lora_config", object()),
-                (offloader, "return_value", object()),
+                (m3, "get_offloader", lambda: object()),
                 (torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None),
             ):
                 with self.subTest(attr=attr), patch.object(obj, attr, value):
                     MiniMaxM3Model._init_m3_agmm(model, config)
                     supported_proj.assert_not_called()
                     self.assertFalse(hasattr(attn, "agmm_modules"))
+
+            profile.return_value.supports.return_value = True
+            config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+            with patch.object(m3, "is_fused_add_norm_quant_enabled", return_value=False) as enabled:
+                MiniMaxM3Model._init_m3_agmm(model, config)
+            profile.return_value.supports.assert_called_with(m3.HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            enabled.assert_called_once_with(m3.kMxfp8Dynamic)
+            attn.qkv_proj.register_buffer.assert_not_called()
 
     def test_mxfp8_stage_entry(self):
         x = torch.ones(4, 64, dtype=torch.bfloat16)
@@ -873,7 +882,6 @@ class TestAGMMIntegration(unittest.TestCase):
         op = torch.ops.vllm.agmm_with_residual
         self.assertEqual(sum(node.target in (op, op.default) for node in graphs[0].graph.nodes), 1)
 
-    @patch.object(m3, "get_ascend_device_type", new=lambda: m3.AscendDeviceType.A3)
     def test_model_binds_only_local_supported_packed_projections(self):
         config = SimpleNamespace(
             model_config=SimpleNamespace(
@@ -903,8 +911,10 @@ class TestAGMMIntegration(unittest.TestCase):
             patch.object(m3, "is_rl_weight_update_enabled", return_value=False) as rl_enabled,
             patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()) as offloader,
             patch.object(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", create=True),
+            patch.object(m3, "get_current_hardware_profile") as profile,
             patch.object(m3, "is_agmm_supported", side_effect=[False, True]) as supported_proj,
         ):
+            profile.return_value.supports.return_value = False
             MiniMaxM3Model(vllm_config=config)
             rl_enabled.assert_called_once_with(config)
             offloader.assert_called_once_with()
