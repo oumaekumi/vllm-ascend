@@ -669,6 +669,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
 
 
 class TestAGMMIntegration(unittest.TestCase):
+    @patch.object(m3, "get_ascend_device_type", new=lambda: m3.AscendDeviceType.A3)
     def test_unsupported_deployment_skips_agmm_layer_checks(self):
         attn = SimpleNamespace(qkv_proj=Mock(spec=m3.AscendMiniMaxM3QKVParallelLinearWithIndexer))
         layer = SimpleNamespace(self_attn=attn, input_layernorm=nn.Identity())
@@ -698,13 +699,62 @@ class TestAGMMIntegration(unittest.TestCase):
                     supported_proj.assert_not_called()
                     self.assertFalse(hasattr(attn, "agmm_modules"))
 
+    def test_mxfp8_stage_entry(self):
+        x = torch.ones(4, 64, dtype=torch.bfloat16)
+        norm, proj = Mock(weight=x[0], variance_epsilon=1e-6), Mock(return_value=(x, None))
+        layer = SimpleNamespace(input_layernorm=norm, self_attn=SimpleNamespace(qkv_proj=proj))
+        with patch.object(m3, "maybe_fused_rms_norm_quant", return_value=x) as fused:
+            _, residual = MiniMaxM3DecoderLayer._entry_qkv(layer, x, None)
+        self.assertIs(residual, x)
+        torch.testing.assert_close(fused.call_args.args[1], 1.0 + norm.weight)
+        proj.assert_called_once_with(x)
+
+        updated = x + 1
+        with patch.object(m3, "maybe_fused_add_norm_quant", return_value=(x, updated)) as produce:
+            _, residual = MiniMaxM3DecoderLayer._entry_qkv(layer, x, x)
+        produce.assert_called_once_with(x, x, norm, proj)
+        self.assertIs(residual, updated)
+
+    def test_agmm_v3_local_rows(self):
+        for rows in (511, 512, 4096):
+            x = torch.ones(rows, 8, dtype=torch.bfloat16)
+            norm = Mock(weight=x[0], return_value=(x, x))
+            proj = Mock(agmm_v3_weight=object(), agmm_v3_scale=object())
+            attn = SimpleNamespace(agmm_modules=(norm, proj))
+            qa = QuantizedActivation(
+                data=x, scale=torch.ones(rows, 1, 2), orig_dtype=x.dtype, orig_shape=x.shape, quant_key=m3.kMxfp8Dynamic
+            )
+            out = torch.empty(4 * rows, 4)
+            proj.return_value = (out[:-1], None)
+            with (
+                self.subTest(rows=rows),
+                patch.object(m3, "maybe_fused_add_norm_quant", return_value=(qa, x)) as produce,
+                patch.object(m3, "sp_all_gather", return_value=x.repeat(4, 1)) as gather,
+                patch.object(agmm, "get_tp_group"),
+                patch.object(agmm, "all_gather_quant_matmul", return_value=(out, None, None)) as v3,
+            ):
+                y, residual = MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, torch.arange(4 * rows - 1))
+                self.assertEqual(y.shape, out[:-1].shape)
+                self.assertIs(residual, x)
+                if rows == 511:
+                    produce.assert_not_called()
+                    v3.assert_not_called()
+                    gather.assert_called_once_with(x)
+                    proj.assert_called_once()
+                else:
+                    v3.assert_called_once()
+                    self.assertIs(v3.call_args.args[1], proj.agmm_v3_weight)
+                    self.assertIs(v3.call_args.kwargs["x2_scale"], proj.agmm_v3_scale)
+                    gather.assert_not_called()
+                    proj.assert_not_called()
+
     def test_m3_agmm_projects_once(self):
         x = torch.ones(512, 8, dtype=torch.bfloat16)
         data, scale = x.to(torch.int8), torch.ones(512)
         activation = QuantizedActivation(
             data=data, scale=scale, orig_dtype=x.dtype, orig_shape=x.shape, quant_key=m3.kInt8DynamicTokenSym
         )
-        norm, proj = Mock(weight=x[0]), Mock()
+        norm, proj = Mock(weight=x[0]), Mock(spec=["weight", "weight_scale_fp32"])
         qkv = torch.zeros(1024, 4)
         positions = torch.arange(1023)
         with (
@@ -823,6 +873,7 @@ class TestAGMMIntegration(unittest.TestCase):
         op = torch.ops.vllm.agmm_with_residual
         self.assertEqual(sum(node.target in (op, op.default) for node in graphs[0].graph.nodes), 1)
 
+    @patch.object(m3, "get_ascend_device_type", new=lambda: m3.AscendDeviceType.A3)
     def test_model_binds_only_local_supported_packed_projections(self):
         config = SimpleNamespace(
             model_config=SimpleNamespace(

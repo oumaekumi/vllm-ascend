@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""INT8 AllGather Matmul for sequence-parallel column projections."""
+"""INT8 and MXFP8 AllGather Matmul for sequence-parallel column projections."""
 
 import torch
 import torch_npu
@@ -11,6 +11,11 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+try:
+    from cann_ops_transformer import all_gather_quant_matmul
+except ImportError:
+    all_gather_quant_matmul = None
 
 
 def agmm_with_residual(
@@ -57,6 +62,19 @@ def is_agmm_supported(layer) -> bool:
     )
 
 
+def is_agmm_v3_supported(layer) -> bool:
+    """Keep ND weights only for packed MXFP8 projections that can use V3."""
+    scheme = getattr(layer.quant_method, "quant_method", layer.quant_method)
+    return (
+        all_gather_quant_matmul is not None
+        and layer.tp_size in (2, 4, 8, 16)
+        and layer.bias is None
+        and scheme.group_size == 32
+        and 256 <= layer.input_size_per_partition < 65535
+        and layer.input_size_per_partition % 64 == 0
+    )
+
+
 def all_gather_matmul(
     x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
@@ -74,5 +92,24 @@ def all_gather_matmul(
         gather_output=True,
         output_dtype=torch.bfloat16,
         comm_mode="aiv",
+    )
+    return output
+
+
+def all_gather_matmul_v3(
+    x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """Gather MXFP8 shards and project with the ND weight using AGMM V3."""
+    output, _, _ = all_gather_quant_matmul(
+        x,
+        weight,
+        get_tp_group().device_group,
+        x1_scale=x_scale,
+        x2_scale=weight_scale,
+        group_sizes=[1, 1, 32],
+        x1_scale_dtype=293,  # E8M0
+        x2_scale_dtype=293,
+        y_dtype=15,  # BF16
+        comm_mode="aiv_urma",
     )
     return output

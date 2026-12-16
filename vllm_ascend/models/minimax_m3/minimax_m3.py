@@ -65,7 +65,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kMxfp8Dynamic
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -96,6 +96,7 @@ from vllm.model_executor.models.utils import (
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
@@ -115,7 +116,11 @@ from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardwa
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
-from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
+from vllm_ascend.models.common.ops.fused_norm_quant import (
+    is_fused_add_norm_quant_enabled,
+    maybe_fused_add_norm_quant,
+    maybe_fused_rms_norm_quant,
+)
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -141,7 +146,12 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import (
     pack_mxfp4_query_and_insert_cache,
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _index_key_scale, _quantize_index_int8
-from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
+from vllm_ascend.ops.agmm import (
+    all_gather_matmul,
+    all_gather_matmul_v3,
+    is_agmm_supported,
+    is_agmm_v3_supported,
+)
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -159,6 +169,9 @@ _MMRS_MAX_TOKENS = 16384
 # Padded rows per rank before AllGather. A3 TP4 NZ prefill measurements
 # showed 4.16% lower projection latency at 512 rows and 22.16% at 1024.
 _AGMM_MIN_LOCAL_TOKENS = 512
+# A5 TP4 MXFP8 projection benchmarks informed this cutoff. End-to-end
+# serving tests confirmed V3 dispatch at 512 local rows (2048 tokens).
+_AGMM_V3_MIN_LOCAL_TOKENS = 512
 
 
 def _resolve_layer_kv_cache_dtype(
@@ -688,18 +701,34 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         norm, proj = self.agmm_modules
         full_num_tokens = positions.shape[0]
-        if x.shape[0] >= _AGMM_MIN_LOCAL_TOKENS and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16:
+        use_v3 = hasattr(proj, "agmm_v3_weight")
+        if use_v3:
+            fuse = x.shape[0] >= _AGMM_V3_MIN_LOCAL_TOKENS
+            key = kMxfp8Dynamic
+        else:
+            fuse = (
+                x.shape[0] >= _AGMM_MIN_LOCAL_TOKENS
+                and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
+            )
+            key = kInt8DynamicTokenSym
+
+        if fuse:
             normalized, residual = maybe_fused_add_norm_quant(x, residual, norm, proj)
-            activation = as_quantized_activation(normalized, kInt8DynamicTokenSym)
-            if activation is not None:
-                qkv = all_gather_matmul(activation.data, proj.weight, activation.scale, proj.weight_scale_fp32)
-                return qkv[:full_num_tokens], residual
+            activation = as_quantized_activation(normalized, key)
         else:
             normalized, residual = norm(x, residual)
+            activation = None
 
-        # The shared helper may have already normalized the shard without quantizing it.
-        qkv, _ = proj(sp_all_gather(normalized)[:full_num_tokens])
-        return qkv, residual
+        if activation is None:
+            # The helper may already have normalized the shard without quantizing it.
+            qkv, _ = proj(sp_all_gather(normalized)[:full_num_tokens])
+            return qkv, residual
+
+        if use_v3:
+            qkv = all_gather_matmul_v3(activation.data, proj.agmm_v3_weight, activation.scale, proj.agmm_v3_scale)
+        else:
+            qkv = all_gather_matmul(activation.data, proj.weight, activation.scale, proj.weight_scale_fp32)
+        return qkv[:full_num_tokens], residual
 
     def forward(
         self,
@@ -1233,6 +1262,21 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+    _fuse_entry_qkv = False
+
+    def _entry_qkv(
+        self, x: torch.Tensor, residual: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The first local layer receives full tokens, including at a PP boundary."""
+        norm, proj = self.input_layernorm, self.self_attn.qkv_proj
+        if residual is None:
+            residual = x
+            normalized = maybe_fused_rms_norm_quant(x, 1.0 + norm.weight, norm.variance_epsilon, proj)
+        else:
+            normalized, residual = maybe_fused_add_norm_quant(x, residual, norm, proj)
+        qkv, _ = proj(normalized)
+        return qkv, residual
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1267,6 +1311,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.self_attn.layer_name,
                 self.self_attn.qkv_proj.output_size_per_partition,
             )
+            hidden_states = self.self_attn(positions, hidden_states, precomputed_qkv=qkv)
+        elif (
+            not input_is_sequence_parallel
+            and hidden_states.dtype == torch.bfloat16
+            and self._fuse_entry_qkv
+        ):
+            qkv, residual = self._entry_qkv(hidden_states, residual)
             hidden_states = self.self_attn(positions, hidden_states, precomputed_qkv=qkv)
         else:
             if residual is None:
@@ -1362,17 +1413,40 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             or config.lora_config is not None
             or is_rl_weight_update_enabled(config)
             or not isinstance(get_offloader(), NoopOffloader)
-            or not callable(getattr(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None))
         ):
             return
 
-        # Each pipeline stage starts with full tokens, before the first SP shard.
-        for layer in islice(self.layers, self.start_layer + 1, self.end_layer):
+        is_a5 = get_ascend_device_type() == AscendDeviceType.A5
+        if is_a5:
+            if config.model_config.dtype != torch.bfloat16 or not is_fused_add_norm_quant_enabled(kMxfp8Dynamic):
+                return
+            tp = config.parallel_config.tensor_parallel_size
+            max_rows = cdiv(config.scheduler_config.max_num_batched_tokens, tp)
+        elif not callable(getattr(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None)):
+            return
+
+        # Only A5 fuses the first local layer, which receives full tokens.
+        start = self.start_layer if is_a5 else self.start_layer + 1
+        for index, layer in enumerate(islice(self.layers, start, self.end_layer), start):
             attn = layer.self_attn
             proj = attn.qkv_proj
-            if isinstance(proj, AscendMiniMaxM3QKVParallelLinearWithIndexer) and is_agmm_supported(proj):
-                # Keep references without registering the decoder's norm on attention a second time.
-                attn.agmm_modules = (layer.input_layernorm, proj)
+            if not isinstance(proj, AscendMiniMaxM3QKVParallelLinearWithIndexer):
+                continue
+            if is_a5:
+                if not _is_w8a8_mxfp8_linear(proj):
+                    continue
+                if index == self.start_layer:
+                    layer._fuse_entry_qkv = True
+                    continue
+                if max_rows < _AGMM_V3_MIN_LOCAL_TOKENS or not is_agmm_v3_supported(proj):
+                    continue
+                proj.register_buffer("agmm_v3_weight", None, persistent=False)
+                proj.register_buffer("agmm_v3_scale", None, persistent=False)
+            elif not is_agmm_supported(proj):
+                continue
+
+            # Keep references without registering the decoder's norm on attention a second time.
+            attn.agmm_modules = (layer.input_layernorm, proj)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

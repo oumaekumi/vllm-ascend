@@ -132,6 +132,11 @@ def _fused_add_norm_quant_producers():
     return MappingProxyType(producers)
 
 
+def is_fused_add_norm_quant_enabled(key: QuantKey) -> bool:
+    """Use the same hardware and compilation policy when binding a projection."""
+    return key in _fused_add_norm_quant_producers()
+
+
 def maybe_fused_add_norm_quant(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
