@@ -149,6 +149,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _index_key_scale, _quan
 from vllm_ascend.ops.agmm import (
     all_gather_matmul,
     all_gather_matmul_v3,
+    get_agmm_v3_max_rows,
     is_agmm_supported,
     is_agmm_v3_supported,
 )
@@ -701,9 +702,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         norm, proj = self.agmm_modules
         full_num_tokens = positions.shape[0]
-        use_v3 = hasattr(proj, "agmm_v3_weight")
-        if use_v3:
-            fuse = x.shape[0] >= _AGMM_V3_MIN_LOCAL_TOKENS
+        v3_max_rows = getattr(self, "agmm_v3_max_rows", None)
+        if v3_max_rows is not None:
+            fuse = _AGMM_V3_MIN_LOCAL_TOKENS <= x.shape[0] <= v3_max_rows
             key = kMxfp8Dynamic
         else:
             fuse = (
@@ -724,7 +725,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             qkv, _ = proj(sp_all_gather(normalized)[:full_num_tokens])
             return qkv, residual
 
-        if use_v3:
+        if v3_max_rows is not None:
             qkv = all_gather_matmul_v3(activation.data, proj.agmm_v3_weight, activation.scale, proj.agmm_v3_scale)
         else:
             qkv = all_gather_matmul(activation.data, proj.weight, activation.scale, proj.weight_scale_fp32)
@@ -1416,6 +1417,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 return
             tp = config.parallel_config.tensor_parallel_size
             max_rows = cdiv(config.scheduler_config.max_num_batched_tokens, tp)
+            v3_max_rows = None
         elif not callable(getattr(torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None)):
             return
 
@@ -1434,6 +1436,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                     continue
                 if max_rows < _AGMM_V3_MIN_LOCAL_TOKENS or not is_agmm_v3_supported(proj):
                     continue
+                # All packed QKV layers share the same hidden width and TP group.
+                if v3_max_rows is None:
+                    v3_max_rows = get_agmm_v3_max_rows(proj.input_size_per_partition)
+                    if v3_max_rows < _AGMM_V3_MIN_LOCAL_TOKENS:
+                        return
+                attn.agmm_v3_max_rows = v3_max_rows
                 proj.register_buffer("agmm_v3_weight", None, persistent=False)
                 proj.register_buffer("agmm_v3_scale", None, persistent=False)
             elif not is_agmm_supported(proj):

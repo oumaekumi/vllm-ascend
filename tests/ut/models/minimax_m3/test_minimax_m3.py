@@ -708,6 +708,49 @@ class TestAGMMIntegration(unittest.TestCase):
             enabled.assert_called_once_with(m3.kMxfp8Dynamic)
             attn.qkv_proj.register_buffer.assert_not_called()
 
+    def test_mxfp8_stage_bindings(self):
+        config = SimpleNamespace(
+            lora_config=None,
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+            parallel_config=SimpleNamespace(use_sequence_parallel_moe=True, tensor_parallel_size=4),
+            scheduler_config=SimpleNamespace(),
+        )
+
+        def layer():
+            proj = nn.Module()
+            proj.input_size_per_partition = 6144
+            attn = SimpleNamespace(qkv_proj=proj)
+            return SimpleNamespace(self_attn=attn, input_layernorm=nn.Identity(), _fuse_entry_qkv=False)
+
+        for budget, capacity, bind in ((2044, 5213, False), (2045, 5213, True), (2045, 511, False)):
+            first, second = layer(), layer()
+            model = SimpleNamespace(start_layer=2, end_layer=4, layers=[None, None, first, second])
+            config.scheduler_config.max_num_batched_tokens = budget
+            with (
+                self.subTest(budget=budget, capacity=capacity),
+                patch.object(m3, "get_current_hardware_profile") as profile,
+                patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()),
+                patch.object(m3, "is_rl_weight_update_enabled", return_value=False),
+                patch.object(m3, "is_fused_add_norm_quant_enabled", return_value=True),
+                patch.object(m3, "AscendMiniMaxM3QKVParallelLinearWithIndexer", nn.Module),
+                patch.object(m3, "_is_w8a8_mxfp8_linear", return_value=True),
+                patch.object(m3, "is_agmm_v3_supported", return_value=True),
+                patch.object(m3, "get_agmm_v3_max_rows", return_value=capacity) as limit,
+            ):
+                profile.return_value.supports.return_value = True
+                MiniMaxM3Model._init_m3_agmm(model, config)
+                self.assertTrue(first._fuse_entry_qkv)
+                self.assertFalse(second._fuse_entry_qkv)
+                self.assertFalse(hasattr(first.self_attn, "agmm_modules"))
+                self.assertFalse(first.self_attn.qkv_proj._buffers)
+                self.assertEqual(limit.call_count, int(budget == 2045))
+                attn = second.self_attn
+                self.assertEqual(hasattr(attn, "agmm_modules"), bind)
+                expected = {"agmm_v3_weight", "agmm_v3_scale"} if bind else set()
+                self.assertEqual(set(attn.qkv_proj._buffers), expected)
+                if bind:
+                    self.assertEqual(attn.agmm_v3_max_rows, capacity)
+
     def test_mxfp8_stage_entry(self):
         x = torch.ones(4, 64, dtype=torch.bfloat16)
         norm, proj = Mock(weight=x[0], variance_epsilon=1e-6), Mock(return_value=(x, None))
@@ -725,11 +768,11 @@ class TestAGMMIntegration(unittest.TestCase):
         self.assertIs(residual, updated)
 
     def test_agmm_v3_local_rows(self):
-        for rows in (511, 512, 4096):
+        for rows in (511, 512, 4096, 5213, 5214):
             x = torch.ones(rows, 8, dtype=torch.bfloat16)
             norm = Mock(weight=x[0], return_value=(x, x))
             proj = Mock(agmm_v3_weight=object(), agmm_v3_scale=object())
-            attn = SimpleNamespace(agmm_modules=(norm, proj))
+            attn = SimpleNamespace(agmm_modules=(norm, proj), agmm_v3_max_rows=5213)
             qa = QuantizedActivation(
                 data=x, scale=torch.ones(rows, 1, 2), orig_dtype=x.dtype, orig_shape=x.shape, quant_key=m3.kMxfp8Dynamic
             )
@@ -745,7 +788,7 @@ class TestAGMMIntegration(unittest.TestCase):
                 y, residual = MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, torch.arange(4 * rows - 1))
                 self.assertEqual(y.shape, out[:-1].shape)
                 self.assertIs(residual, x)
-                if rows == 511:
+                if rows in (511, 5214):
                     produce.assert_not_called()
                     v3.assert_not_called()
                     gather.assert_called_once_with(x)

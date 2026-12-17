@@ -6,7 +6,7 @@ import torch
 import torch_npu
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kMxfp8Dynamic
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
@@ -14,8 +14,14 @@ from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 try:
     from cann_ops_transformer import all_gather_quant_matmul
+    from cann_ops_transformer.ops.mc2.common import CommChannelBuilderManager
 except ImportError:
     all_gather_quant_matmul = None
+
+_ACL_FLOAT8_E8M0 = 293
+_ACL_BF16 = 15
+_MX_GROUP_SIZE = 32
+_HCCL_RESERVED_BYTES = 2 * 1024 * 1024
 
 
 def agmm_with_residual(
@@ -63,16 +69,30 @@ def is_agmm_supported(layer) -> bool:
 
 
 def is_agmm_v3_supported(layer) -> bool:
-    """Keep ND weights only for packed MXFP8 projections that can use V3."""
-    scheme = getattr(layer.quant_method, "quant_method", layer.quant_method)
+    """The caller checks MX fusion capability and the packed W8A8 MXFP8 scheme."""
     return (
         all_gather_quant_matmul is not None
         and layer.tp_size in (2, 4, 8, 16)
         and layer.bias is None
-        and scheme.group_size == 32
+        and layer.custom_op is None
+        and get_ascend_input_quant_key(layer) == kMxfp8Dynamic
+        and layer.quant_method.quant_method.group_size == _MX_GROUP_SIZE
         and 256 <= layer.input_size_per_partition < 65535
         and layer.input_size_per_partition % 64 == 0
     )
+
+
+def get_agmm_v3_max_rows(k: int) -> int:
+    """Bound the local rows by the smallest HCCL buffer in this TP group."""
+    group = get_tp_group()
+    backend = group.device_group._get_backend(torch.device("npu"))
+    hcom = backend.get_hccl_comm_name(group.rank_in_group)
+    buffer_bytes = CommChannelBuilderManager(hcom).get_hccl_buffer_size()
+    # K is 64-aligned. Each group of 32 FP8 values adds one E8M0 scale byte.
+    row_bytes = group.world_size * (k + k // _MX_GROUP_SIZE)
+    rows = torch.tensor((buffer_bytes - _HCCL_RESERVED_BYTES) // row_bytes, device="cpu")
+    torch.distributed.all_reduce(rows, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
+    return int(rows.item())
 
 
 def all_gather_matmul(
@@ -106,10 +126,10 @@ def all_gather_matmul_v3(
         get_tp_group().device_group,
         x1_scale=x_scale,
         x2_scale=weight_scale,
-        group_sizes=[1, 1, 32],
-        x1_scale_dtype=293,  # E8M0
-        x2_scale_dtype=293,
-        y_dtype=15,  # BF16
+        group_sizes=[1, 1, _MX_GROUP_SIZE],
+        x1_scale_dtype=_ACL_FLOAT8_E8M0,
+        x2_scale_dtype=_ACL_FLOAT8_E8M0,
+        y_dtype=_ACL_BF16,
         comm_mode="aiv_urma",
     )
     return output
