@@ -118,17 +118,24 @@ def test_agmm_v3_projection_requirements(mx_layer):
             assert not agmm.is_agmm_v3_supported(mx_layer), attr
 
 
-def test_agmm_v3_max_rows():
+@pytest.mark.parametrize("rows,expected", [(511, None), (512, 512), (5213, 5213)])
+def test_init_agmm_v3_context(rows, expected):
     group = Mock(world_size=4, rank_in_group=1)
     get_comm = group.device_group._get_backend.return_value.get_hccl_comm_name
+    get_comm.return_value = "group_name_3"
     with (
         patch.object(agmm, "get_tp_group", return_value=group),
         patch.object(agmm, "CommChannelBuilderManager", create=True) as builder,
     ):
-        builder.return_value.get_hccl_buffer_size.return_value = 128 * 1024**2
-        assert agmm.get_agmm_v3_max_rows(6144) == 5213
+        manager = builder.return_value
+        manager.get_hccl_buffer_size.return_value = 2 * 1024**2 + 4 * rows * (6144 + 192)
+        assert agmm.init_agmm_v3_context(6144, 512) == expected
         get_comm.assert_called_once_with(1)
         builder.assert_called_once_with(get_comm.return_value)
+        if expected is None:
+            manager.create_context.assert_not_called()
+        else:
+            manager.create_context.assert_called_once_with("group_name_3all_gather_matmul")
 
 
 def test_all_gather_matmul_v3():

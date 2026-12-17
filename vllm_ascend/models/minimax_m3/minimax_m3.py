@@ -153,7 +153,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _index_key_scale, _quan
 from vllm_ascend.ops.agmm import (
     all_gather_matmul,
     all_gather_matmul_v3,
-    get_agmm_v3_max_rows,
+    init_agmm_v3_context,
     is_agmm_supported,
     is_agmm_v3_supported,
 )
@@ -1613,8 +1613,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                     continue
                 # All packed QKV layers share the same hidden width and TP group.
                 if v3_max_rows is None:
-                    v3_max_rows = get_agmm_v3_max_rows(proj.input_size_per_partition)
-                    if v3_max_rows < _AGMM_V3_MIN_LOCAL_TOKENS:
+                    v3_max_rows = init_agmm_v3_context(proj.input_size_per_partition, _AGMM_V3_MIN_LOCAL_TOKENS)
+                    if v3_max_rows is None:
                         return
                 attn.agmm_v3_max_rows = v3_max_rows
                 proj.register_buffer("agmm_v3_weight", None, persistent=False)

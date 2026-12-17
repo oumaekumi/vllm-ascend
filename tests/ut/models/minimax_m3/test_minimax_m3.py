@@ -720,7 +720,7 @@ class TestAGMMIntegration(unittest.TestCase):
             attn = SimpleNamespace(qkv_proj=proj)
             return SimpleNamespace(self_attn=attn, input_layernorm=nn.Identity(), _fuse_entry_qkv=False)
 
-        for budget, capacity, bind in ((2044, 5213, False), (2045, 5213, True), (2045, 511, False)):
+        for budget, capacity, bind in ((2044, 5213, False), (2045, 5213, True), (2045, None, False)):
             first, second = layer(), layer()
             model = SimpleNamespace(start_layer=2, end_layer=4, layers=[None, None, first, second])
             config.scheduler_config.max_num_batched_tokens = budget
@@ -733,7 +733,7 @@ class TestAGMMIntegration(unittest.TestCase):
                 patch.object(m3, "AscendMiniMaxM3QKVParallelLinearWithIndexer", nn.Module),
                 patch.object(m3, "_is_w8a8_mxfp8_linear", return_value=True),
                 patch.object(m3, "is_agmm_v3_supported", return_value=True),
-                patch.object(m3, "get_agmm_v3_max_rows", return_value=capacity) as limit,
+                patch.object(m3, "init_agmm_v3_context", return_value=capacity) as limit,
             ):
                 profile.return_value.supports.return_value = True
                 MiniMaxM3Model._init_m3_agmm(model, config)

@@ -113,15 +113,22 @@ def is_agmm_v3_supported(layer) -> bool:
     return True
 
 
-def get_agmm_v3_max_rows(k: int) -> int:
-    """Compute the local row limit from the TP group's HCCL buffer size."""
+def init_agmm_v3_context(k: int, min_rows: int) -> int | None:
+    """Set up V3 channels before profiling and return the supported local row limit."""
     group = get_tp_group()
     backend = group.device_group._get_backend(torch.device("npu"))
     hcom = backend.get_hccl_comm_name(group.rank_in_group)
-    buffer_bytes = CommChannelBuilderManager(hcom).get_hccl_buffer_size()
+    builder = CommChannelBuilderManager(hcom)
+    buffer_bytes = builder.get_hccl_buffer_size()
     # K is 64-aligned. Each group of 32 FP8 values adds one E8M0 scale byte.
     row_bytes = group.world_size * (k + k // _MX_GROUP_SIZE)
-    return (buffer_bytes - _HCCL_RESERVED_BYTES) // row_bytes
+    max_rows = (buffer_bytes - _HCCL_RESERVED_BYTES) // row_bytes
+    if max_rows < min_rows:
+        return None
+
+    # Match CANN's all_gather_quant_matmul tag so the first forward reuses the URMA/UBMEM channels.
+    builder.create_context(hcom + "all_gather_matmul")
+    return max_rows
 
 
 def all_gather_matmul(
