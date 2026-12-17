@@ -77,16 +77,40 @@ def is_agmm_supported(layer) -> bool:
 
 def is_agmm_v3_supported(layer) -> bool:
     """The caller checks MX fusion capability and the packed W8A8 MXFP8 scheme."""
-    return (
-        all_gather_quant_matmul is not None
-        and layer.tp_size in (2, 4, 8, 16)
-        and layer.bias is None
-        and layer.custom_op is None
-        and get_ascend_input_quant_key(layer) == kMxfp8Dynamic
-        and layer.quant_method.quant_method.group_size == _MX_GROUP_SIZE
-        and 256 <= layer.input_size_per_partition < 65535
-        and layer.input_size_per_partition % 64 == 0
-    )
+    # The V3 kernel is optional and may be missing from the installed CANN package.
+    if all_gather_quant_matmul is None:
+        return False
+
+    # V3 supports only these TP group sizes.
+    if layer.tp_size not in (2, 4, 8, 16):
+        return False
+
+    # The fused projection does not apply a bias.
+    if layer.bias is not None:
+        return False
+
+    # Calling V3 directly would bypass the layer's custom projection.
+    if layer.custom_op is not None:
+        return False
+
+    # The fused norm must produce MXFP8 activations and their dynamic scales.
+    if get_ascend_input_quant_key(layer) != kMxfp8Dynamic:
+        return False
+
+    # V3 consumes one E8M0 scale per group of 32 values along K.
+    if layer.quant_method.quant_method.group_size != _MX_GROUP_SIZE:
+        return False
+
+    # The V3 kernel limits the input width of each TP partition.
+    k = layer.input_size_per_partition
+    if not 256 <= k < 65535:
+        return False
+
+    # Each packed scale pair covers two 32-element groups without padding.
+    if k % 64 != 0:  # noqa: SIM103 - Keep each V3 eligibility check explicit.
+        return False
+
+    return True
 
 
 def get_agmm_v3_max_rows(k: int) -> int:
