@@ -117,13 +117,11 @@ def test_agmm_v3_max_rows():
     with (
         patch.object(agmm, "get_tp_group", return_value=group),
         patch.object(agmm, "CommChannelBuilderManager", create=True) as builder,
-        patch.object(torch.distributed, "all_reduce") as reduce,
     ):
         builder.return_value.get_hccl_buffer_size.return_value = 128 * 1024**2
         assert agmm.get_agmm_v3_max_rows(6144) == 5213
         get_comm.assert_called_once_with(1)
         builder.assert_called_once_with(get_comm.return_value)
-        assert reduce.call_args.kwargs == {"op": torch.distributed.ReduceOp.MIN, "group": group.cpu_group}
 
 
 def test_all_gather_matmul_v3():

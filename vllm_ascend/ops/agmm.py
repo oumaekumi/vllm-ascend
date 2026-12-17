@@ -83,16 +83,14 @@ def is_agmm_v3_supported(layer) -> bool:
 
 
 def get_agmm_v3_max_rows(k: int) -> int:
-    """Bound the local rows by the smallest HCCL buffer in this TP group."""
+    """Compute the local row limit from the TP group's HCCL buffer size."""
     group = get_tp_group()
     backend = group.device_group._get_backend(torch.device("npu"))
     hcom = backend.get_hccl_comm_name(group.rank_in_group)
     buffer_bytes = CommChannelBuilderManager(hcom).get_hccl_buffer_size()
     # K is 64-aligned. Each group of 32 FP8 values adds one E8M0 scale byte.
     row_bytes = group.world_size * (k + k // _MX_GROUP_SIZE)
-    rows = torch.tensor((buffer_bytes - _HCCL_RESERVED_BYTES) // row_bytes, device="cpu")
-    torch.distributed.all_reduce(rows, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
-    return int(rows.item())
+    return (buffer_bytes - _HCCL_RESERVED_BYTES) // row_bytes
 
 
 def all_gather_matmul(
