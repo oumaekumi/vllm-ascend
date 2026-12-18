@@ -1,6 +1,6 @@
 # A2 and A3 share weights but have different node counts, images and defaults.
 meta:
-  date_updated: 2026-12-17
+  date_updated: 2026-12-18
   hardware:
     ascend_910b: verified
     ascend_910c: verified
@@ -239,7 +239,7 @@ presets:
     default: true
     source:
       label: MiniMax-M3.1-Flash 5.1 (PR 26621)
-      href: https://github.com/vllm-project/vllm-ascend/blob/e0214d26567cbf97ae51729ebdfe4805ad463b62/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L193
+      href: https://github.com/vllm-project/vllm-ascend/blob/506b85f25e18be4d294f5f0894d0f4735d8019d8/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L193
     select:
       frontend: python
       features: {reasoning: true, tool_calling: false, text_only: false}
@@ -500,7 +500,7 @@ presets:
     variants: [ascend_w4a8]
     source:
       label: MiniMax-M3.1-Flash 5.5 (PR 26621)
-      href: https://github.com/vllm-project/vllm-ascend/blob/e0214d26567cbf97ae51729ebdfe4805ad463b62/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2384
+      href: https://github.com/vllm-project/vllm-ascend/blob/506b85f25e18be4d294f5f0894d0f4735d8019d8/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2440
     router_port: 19080
     select:
       frontend: python
@@ -728,11 +728,11 @@ presets:
       features: {reasoning: true, tool_calling: true, text_only: true}
     remove_args: [--block-size]
     args: *mx_pd_common
-    env: &a5_pool_env
+    env:
       <<: *store_env
       ASCEND_LOCAL_COMM_RES_PATH: /etc/hixlep/
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
-    pd_launch: &a5_launch
+    pd_launch:
       setup_url: *pool_setup
       hosts: [p, d0, d1]
       proxy: {host: p, args: [--max-retries, '0', --workers, '4']}
@@ -789,7 +789,7 @@ presets:
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
         json_args:
-          --kv-transfer-config: &mx_pool_prefill_kv
+          --kv-transfer-config:
             kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_producer
@@ -823,7 +823,7 @@ presets:
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
         json_args:
-          --kv-transfer-config: &mx_pool_decode_kv
+          --kv-transfer-config:
             kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_consumer
@@ -833,7 +833,7 @@ presets:
               ascend_local_comm_res_path: /etc/hixlep
               prefill: {pp_size: "{prefill_pp_size}"}
               decode: {pp_size: "{decode_pp_size}"}
-        processes: &mx_pool_decode_processes
+        processes:
           - {id: dec0, host: d0, devices: [0, 1, 2, 3, 4, 5, 6, 7], dp_start: 0, local_dp: 2, http_port: 31060, lookup_id: 37100}
           - {id: dec1, host: d1, devices: [0, 1, 2, 3, 4, 5, 6, 7], dp_start: 2, local_dp: 2, http_port: 31060, lookup_id: 37102}
     points: *mx_inputs
@@ -932,7 +932,7 @@ presets:
     default: true
     source:
       label: MiniMax-M3.1-Flash 5.3 (PR 26621)
-      href: https://github.com/vllm-project/vllm-ascend/blob/e0214d26567cbf97ae51729ebdfe4805ad463b62/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L516
+      href: https://github.com/vllm-project/vllm-ascend/blob/506b85f25e18be4d294f5f0894d0f4735d8019d8/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L516
     router_port: 19080
     select: *mx_pd_select
     remove_args: [--block-size]
@@ -994,7 +994,9 @@ presets:
         ]
         env: *mx_pd_decode_env
         json_args:
-          --kv-transfer-config: *mx_pd_decode_kv
+          --kv-transfer-config:
+            <<: *mx_pd_decode_kv
+            kv_port: 25000
     points: &w4_inputs
       128k:
         label: 128K input
@@ -1012,19 +1014,112 @@ presets:
               --additional-config: {enable_fused_mc2: 3, multistream_overlap_shared_expert: false}
 
   ascend_a5_w4a4_pd_pool:
-    label: 950DT W4A4 Mooncake Store PD (1P1D, 3 nodes)
+    label: 950DT W4A4 Memcache PD (1P1D, 3 nodes)
     hardware: ascend_950dt_8x
     strategy: pd_cluster
     variants: [ascend_w4a4]
     source:
       label: MiniMax-M3.1-Flash 5.4 (PR 26621)
-      href: https://github.com/vllm-project/vllm-ascend/blob/e0214d26567cbf97ae51729ebdfe4805ad463b62/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1332
+      href: https://github.com/vllm-project/vllm-ascend/blob/506b85f25e18be4d294f5f0894d0f4735d8019d8/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1380
     router_port: 19080
-    select: *mx_pool_select
+    select:
+      <<: *mx_pool_select
+      kv_offload: ascend_store_memcache
     remove_args: [--block-size]
     args: *w4_pd_common
-    env: *a5_pool_env
-    pd_launch: *a5_launch
+    env:
+      PYTHONHASHSEED: '0'
+      ASCEND_LOCAL_COMM_RES_PATH: /etc/hixlep/
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
+      LD_LIBRARY_PATH: ${PY_LIB}/memfabric_hybrid/lib:${PY_LIB}/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    pd_launch:
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/506b85f25e18be4d294f5f0894d0f4735d8019d8/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1451
+      hosts: [p, d0, d1]
+      proxy: {host: p, args: [--max-retries, '0', --workers, '4']}
+      unset_env: [ASCEND_GLOBAL_RESOURCE_CONFIG]
+      memcache_storage: ssd
+      container:
+        note: >-
+          Use one dedicated 80 GiB cache partition per host. A new pool clears
+          the device on startup. Never use a system disk, model disk or shared device.
+          Set MEMCACHE_CONFIG_DIR to a separate absolute directory on each host.
+        volumes:
+          - /etc/hixlep:/etc/hixlep:ro
+          - ${MEMCACHE_CONFIG_DIR}:/etc/memcache
+        devices: ["$SSD_DEVICE"]
+        passthrough_env: [SSD_DEVICE]
+        host_prep: |
+          set -eu
+          test -b "$SSD_DEVICE"
+          test "$(blockdev --getsize64 "$SSD_DEVICE")" = 85899345920
+          test "$(lsblk -nr -o TYPE "$SSD_DEVICE")" = part || test "$(lsblk -nr -o TYPE "$SSD_DEVICE")" = loop
+          set -o pipefail
+          lsblk -nr -o MOUNTPOINTS "$SSD_DEVICE" | awk 'NF { exit 1 }'
+          if blkid -p "$SSD_DEVICE"; then
+            echo "Refusing a device with a signature" >&2
+            exit 1
+          else
+            test "$?" = 2
+          fi
+          mkdir -p "$MEMCACHE_CONFIG_DIR"
+        reuse_host_prep: |
+          set -eu
+          test -b "$SSD_DEVICE"
+          test "$(blockdev --getsize64 "$SSD_DEVICE")" = 85899345920
+          test -r "$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+      pool_config:
+        - id: meta
+          label: mmc-meta.conf
+          host: p
+          path: $MMC_META_CONFIG_PATH
+          default: /etc/memcache/mmc-meta.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://$HOST_P:15000
+            ock.mmc.meta_service.config_store_url = tcp://$HOST_P:16000
+            ock.mmc.meta_service.metrics_url = http://$HOST_P:18000
+            ock.mmc.log_level = info
+            ock.mmc.evict_threshold_high = 70
+            ock.mmc.evict_threshold_low = 60
+        - id: local
+          label: mmc-local.conf
+          path: $MMC_LOCAL_CONFIG_PATH
+          default: /etc/memcache/mmc-local.conf
+          memcache_template: false
+          note: Each of eight workers needs 64 GB of DRAM and 10 GB of UBS IO memory. All workers share one dedicated 80 GiB partition.
+          text: |
+            ock.mmc.meta_service_url = tcp://$HOST_P:15000
+            ock.mmc.local_service.config_store_url = tcp://$HOST_P:16000
+            ock.mmc.log_level = info
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 64GB
+            ock.mmc.local_service.storage.enabled = true
+            ubsio.disk.path = $SSD_DEVICE
+            ubsio.mem.size_in_gb = 10
+            ubsio.standalone.device_count = 8
+            ubsio.standalone.force_new_disk = true
+            ubsio.wcache.evict_water_level = 0
+            ubsio.wcache.disk_evict_water_level = 90
+      pool_service:
+        - id: meta_service
+          label: Memcache MetaService
+          host: p
+          command: |
+            set -eu
+            unset ASCEND_GLOBAL_RESOURCE_CONFIG
+            export ASCEND_LOCAL_COMM_RES_PATH=/etc/hixlep/
+            export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+            export PYTHONHASHSEED=0
+            export LD_LIBRARY_PATH="$PY_LIB/memfabric_hybrid/lib:$PY_LIB/memcache_hybrid/lib:${LD_LIBRARY_PATH:-}"
+            export MMC_LOCAL_CONFIG_PATH="$MMC_LOCAL_CONFIG_PATH"
+            export MMC_META_CONFIG_PATH="$MMC_META_CONFIG_PATH"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+          ready_when: All three containers can reach the Prefill host on ports 15000 and 16000.
+      stages:
+        - {start: [pref, dec0, dec1, dec2, dec3], wait: http_ready}
+        - {start: [proxy]}
     roles:
       prefill:
         parallelism: tep
@@ -1055,14 +1150,37 @@ presets:
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
         json_args:
-          --kv-transfer-config: *mx_pool_prefill_kv
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_port: null
+            kv_role: kv_producer
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_buffer_device: npu
+                  kv_role: kv_producer
+                  kv_port: 30000
+                  kv_connector_extra_config: &w4_pool_topology
+                    use_ascend_direct: true
+                    ascend_local_comm_res_path: /etc/hixlep
+                    prefill: {dp_size: 1, tp_size: 4, pp_size: 2}
+                    decode: {dp_size: 4, tp_size: 4, pp_size: 1}
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    use_layerwise: true
+                    enable_lookup: true
+                    save_decode_cache: false
         processes: *mx_pool_prefill_processes
       decode:
         parallelism: dep
         dp: 4
         tp: 4
         pp: 1
-        rank_arg: start_rank
+        rank_arg: rank
         args: [
           --data-parallel-rpc-port, '6885',
           --max-num-batched-tokens, '8192',
@@ -1075,8 +1193,63 @@ presets:
         ]
         env: *mx_pool_decode_env
         json_args:
-          --kv-transfer-config: *mx_pool_decode_kv
-        processes: *mx_pool_decode_processes
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_port: null
+            kv_role: kv_consumer
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_buffer_device: npu
+                  kv_role: kv_consumer
+                  kv_port: 25000
+                  kv_connector_extra_config: *w4_pool_topology
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    use_layerwise: false
+                    enable_lookup: false
+                    save_decode_cache: false
+        processes:
+          - id: dec0
+            host: d0
+            devices: [0, 1, 2, 3]
+            dp_start: 0
+            local_dp: 1
+            http_port: 31060
+            kv_port: 25000
+            lookup_id: 37100
+            env: {HCCL_NPU_SOCKET_PORT_RANGE: '60000-60100'}
+          - id: dec1
+            host: d0
+            devices: [4, 5, 6, 7]
+            dp_start: 1
+            local_dp: 1
+            http_port: 31061
+            kv_port: 25032
+            lookup_id: 37101
+            env: {HCCL_NPU_SOCKET_PORT_RANGE: '60200-60300'}
+          - id: dec2
+            host: d1
+            devices: [0, 1, 2, 3]
+            dp_start: 2
+            local_dp: 1
+            http_port: 31060
+            kv_port: 25000
+            lookup_id: 37102
+            env: {HCCL_NPU_SOCKET_PORT_RANGE: '60000-60100'}
+          - id: dec3
+            host: d1
+            devices: [4, 5, 6, 7]
+            dp_start: 3
+            local_dp: 1
+            http_port: 31061
+            kv_port: 25032
+            lookup_id: 37103
+            env: {HCCL_NPU_SOCKET_PORT_RANGE: '60200-60300'}
     points: *w4_inputs
 
   ascend_a5_w4a4_1m_pd:
@@ -1086,7 +1259,7 @@ presets:
     variants: [ascend_w4a4]
     source:
       label: MiniMax-M3.1-Flash 5.5 (PR 26621)
-      href: https://github.com/vllm-project/vllm-ascend/blob/e0214d26567cbf97ae51729ebdfe4805ad463b62/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2384
+      href: https://github.com/vllm-project/vllm-ascend/blob/506b85f25e18be4d294f5f0894d0f4735d8019d8/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2440
     router_port: 19080
     select: *mx_pd_select
     remove_args: [--block-size]
@@ -1166,7 +1339,7 @@ guide_sections:
     | 950DT W8A8-MXFP8 | Mooncake Store PD (1P1D, 3 nodes) | [128K](?hardware=ascend_950dt_8x&variant=ascend_w8a8_mxfp8&strategy=pd_cluster&preset=ascend_a5_w8a8_mxfp8_pd_pool&point=128k) · [16K](?hardware=ascend_950dt_8x&variant=ascend_w8a8_mxfp8&strategy=pd_cluster&preset=ascend_a5_w8a8_mxfp8_pd_pool&point=16k) |
     | 950DT W8A8-MXFP8 | 1M PD (1P1D, 3 nodes) | [1M](?hardware=ascend_950dt_8x&variant=ascend_w8a8_mxfp8&strategy=pd_cluster&preset=ascend_a5_w8a8_mxfp8_1m_pd) |
     | 950DT W4A4 | PD (1P1D, 3 nodes) | [128K](?hardware=ascend_950dt_8x&variant=ascend_w4a4&strategy=pd_cluster&preset=ascend_a5_w4a4_pd&point=128k) · [16K](?hardware=ascend_950dt_8x&variant=ascend_w4a4&strategy=pd_cluster&preset=ascend_a5_w4a4_pd&point=16k) |
-    | 950DT W4A4 | Mooncake Store PD (1P1D, 3 nodes) | [128K](?hardware=ascend_950dt_8x&variant=ascend_w4a4&strategy=pd_cluster&preset=ascend_a5_w4a4_pd_pool&point=128k) · [16K](?hardware=ascend_950dt_8x&variant=ascend_w4a4&strategy=pd_cluster&preset=ascend_a5_w4a4_pd_pool&point=16k) |
+    | 950DT W4A4 | Memcache PD (1P1D, 3 nodes) | [128K](?hardware=ascend_950dt_8x&variant=ascend_w4a4&strategy=pd_cluster&preset=ascend_a5_w4a4_pd_pool&point=128k) · [16K](?hardware=ascend_950dt_8x&variant=ascend_w4a4&strategy=pd_cluster&preset=ascend_a5_w4a4_pd_pool&point=16k) |
     | 950DT W4A4 | 1M PD (1P1D, 3 nodes) | [1M](?hardware=ascend_950dt_8x&variant=ascend_w4a4&strategy=pd_cluster&preset=ascend_a5_w4a4_1m_pd) |
 
     #### Single-node and two-node serving
@@ -1188,30 +1361,69 @@ guide_sections:
     Run the proxy on port 19080 only after all roles are ready.
 
     **Direct PD.** Set PREFILL_NODE_1, DECODE_NODE_1 and DECODE_NODE_2.
-    Set ROUTER_PORT to 19080 when launching from the shell.
-    Start all three hosts within a few seconds. The renderer runs one
-    multi-port supervisor per Decode host. It registers the same port range
-    on both IPs, 19200–19203 on A3, 31260–31261 for A3 1M and 31060–31061
-    on 950DT. MooncakeConnectorV2 derives worker ports from the DP index.
-    Keep the generated worker commands and proxy together. The tutorial's
-    standalone A3 scripts allocate KV ports per rank and use 19300–19303
-    on the second host for standard PD. The 950DT scripts serve two local
-    ranks on one port per host. To reproduce those port assignments or
-    use MindIE Motor Coordinator, follow the matching tutorial scripts.
+    Set ROUTER_PORT to 19080. Start the three hosts within a few seconds.
+    The renderer uses a multi-port supervisor per Decode host. It registers
+    the same ports on both IPs, 19200–19203 on A3, 31260–31261 for A3 1M
+    and 31060–31061 on 950DT. Keep these commands and the proxy together.
+
+    For standard W4A4, the four endpoints match [section 5.3.1](https://github.com/vllm-project/vllm-ascend/blob/506b85f25e18be4d294f5f0894d0f4735d8019d8/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L934).
+    The supervisor uses a shared KV base of 25000. To use the tutorial's
+    separate processes, follow the linked D1 and D2 scripts instead.
+    On each host they use NPUs 0–3 and 4–7, KV ports 25000 and 25032,
+    and HCCL ranges 60000–60100 and 60200–60300. The first host runs
+    global ranks 0–1 and the second runs 2–3. Both use D1 for DP RPC on 6885.
+    For MindIE Motor, register all four endpoints in one Decode group.
+
+    The standard A3 scripts use 19300–19303 on the second host. The
+    W8A8-MXFP8 and 950DT 1M scripts use one Decode endpoint per host.
     For the guide's direct proxy settings, append `--max-retries 0 --workers 4`
     on 950DT for standard PD. For 1M use `--workers 1` and add `--max-retries 0` on 950DT.
 
-    **Mooncake Store.** Select Ascend Store · Mooncake under KV Offload.
-    Bind HOST_P, HOST_D0 and HOST_D1 to the three hosts. Check the local
-    SSD mount and free space before starting containers. Run Pool Config
-    inside each container. The default file is /etc/mooncake/mooncake.json.
-    Set MOONCAKE_CONFIG_PATH to a fresh path to
-    preserve an existing file. A3 reserves 4 GB per worker and 950DT
-    reserves 64 GB. Only 950DT Decode enables preferred_segment.
-    Start Master on HOST_P at port 50088, then follow the generated
-    stages. On A3, start ranks 4–7 after the DP coordinator appears on D1.
-    On 950DT, start all three model hosts together. Repeat a request with
-    the same prefix and check the Prefill logs for a pool hit.
+    #### Three-tier KV caching
+
+    Bind HOST_P, HOST_D0 and HOST_D1 to Prefill, D1 and D2. All profiles
+    use MooncakeConnectorV2 for live KV transfer.
+
+    **W4A4 on 950DT.** Choose Ascend Store · Memcache. Follow the
+    [Memcache prerequisites](https://github.com/vllm-project/vllm-ascend/blob/506b85f25e18be4d294f5f0894d0f4735d8019d8/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L1451).
+    Each host needs one dedicated 80 GiB cache partition shared by its
+    eight workers (240 GiB total). Allow 592 GB of host memory per host
+    for DRAM and UBS IO in addition to vLLM. Before starting Docker, export
+    SSD_DEVICE with the local partition path and MEMCACHE_CONFIG_DIR with
+    the absolute host directory for the INI files. Verify Device UB and
+    install memcache-hybrid and memfabric-hybrid 1.3.0 or later in each container.
+
+    **Warning.** Creating a new pool sets `ubsio.standalone.force_new_disk=true`.
+    LocalService clears the device on startup. Use only a blank, unmounted
+    partition with no filesystem signature and a fresh configuration directory.
+    To reuse a pool, select the existing pool mode and explicitly set
+    `ubsio.standalone.force_new_disk=false` in each existing mmc-local.conf.
+    Verify that ubsio.disk.path matches SSD_DEVICE on that host.
+
+    In each container shell, set PY_LIB before starting MetaService or workers.
+
+    ```bash
+    export PY_LIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+    ```
+
+    The links default to **Use existing pool**. For the setup in section 5.4,
+    select **Prepare new pool**. Generate mmc-meta.conf on P and mmc-local.conf
+    on all three hosts. Start MetaService on P and verify ports 15000 and 16000.
+    Within a few seconds of each other, start one Prefill process on P and
+    two Decode processes each on D1 and D2. Start the proxy once all five
+    APIs are healthy. Prefill performs layerwise lookup.
+    Decode contributes storage with lookup and Decode cache writes disabled.
+
+    **Mooncake Store on A3 and 950DT W8A8-MXFP8.** Check the local SSD
+    mount and free space before starting containers. Run Pool Config inside
+    each container. Set MOONCAKE_CONFIG_PATH to a fresh path to preserve an
+    existing /etc/mooncake/mooncake.json. A3 reserves 4 GB per worker and
+    950DT reserves 64 GB. Only W8A8-MXFP8 Decode enables preferred_segment.
+    Start Master on HOST_P at port 50088. On A3, start ranks 4–7 after
+    the DP coordinator appears on D1. On 950DT, start all three hosts together.
+
+    Repeat a request after the prefix leaves the local Prefill cache. Check
+    the pool logs for a hit and the storage logs for SSD reads after DRAM eviction.
 
     **Input profiles.** The standard limit stays at 133000 tokens. On A3
     the shorter inputs change Prefill budgets. The 4K point uses piecewise
