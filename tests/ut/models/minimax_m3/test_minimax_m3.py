@@ -694,14 +694,14 @@ class TestAGMMIntegration(unittest.TestCase):
                 (m3, "get_offloader", lambda: object()),
             ):
                 with self.subTest(attr=attr), patch.object(obj, attr, value):
-                    MiniMaxM3Model._init_m3_agmm(model, config)
+                    MiniMaxM3Model._init_m3_qkv_fusion(model, config)
                     supported_proj.assert_not_called()
                     self.assertFalse(hasattr(attn, "agmm_modules"))
 
             profile.return_value.supports.return_value = True
             config.model_config = SimpleNamespace(dtype=torch.bfloat16)
             with patch.object(m3, "is_fused_add_norm_quant_enabled", return_value=False) as enabled:
-                MiniMaxM3Model._init_m3_agmm(model, config)
+                MiniMaxM3Model._init_m3_qkv_fusion(model, config)
             profile.return_value.supports.assert_called_with(m3.HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
             enabled.assert_called_once_with(m3.kMxfp8Dynamic)
             attn.qkv_proj.register_buffer.assert_not_called()
@@ -710,7 +710,6 @@ class TestAGMMIntegration(unittest.TestCase):
         config = SimpleNamespace(
             lora_config=None,
             model_config=SimpleNamespace(dtype=torch.bfloat16),
-            parallel_config=SimpleNamespace(use_sequence_parallel_moe=True, tensor_parallel_size=4),
             scheduler_config=SimpleNamespace(),
         )
 
@@ -718,14 +717,21 @@ class TestAGMMIntegration(unittest.TestCase):
             proj = nn.Module()
             proj.input_size_per_partition = 6144
             attn = SimpleNamespace(qkv_proj=proj)
-            return SimpleNamespace(self_attn=attn, input_layernorm=nn.Identity(), _fuse_entry_qkv=False)
+            return SimpleNamespace(self_attn=attn, input_layernorm=nn.Identity(), _fuse_qkv_norm_quant=False)
 
-        for budget, capacity, bind in ((2044, 5213, False), (2045, 5213, True), (2045, None, False)):
+        for tp, use_sp, budget, capacity, bind in (
+            (1, False, 2048, 5213, False),
+            (4, False, 2048, 5213, False),
+            (4, True, 2044, 5213, False),
+            (4, True, 2045, 5213, True),
+            (4, True, 2045, None, False),
+        ):
+            config.parallel_config = SimpleNamespace(use_sequence_parallel_moe=use_sp, tensor_parallel_size=tp)
             first, second = layer(), layer()
             model = SimpleNamespace(start_layer=2, end_layer=4, layers=[None, None, first, second])
             config.scheduler_config.max_num_batched_tokens = budget
             with (
-                self.subTest(budget=budget, capacity=capacity),
+                self.subTest(tp=tp, use_sp=use_sp, budget=budget, capacity=capacity),
                 patch.object(m3, "get_current_hardware_profile") as profile,
                 patch.object(m3, "get_offloader", return_value=m3.NoopOffloader()),
                 patch.object(m3, "is_rl_weight_update_enabled", return_value=False),
@@ -736,12 +742,12 @@ class TestAGMMIntegration(unittest.TestCase):
                 patch.object(m3, "init_agmm_v3_context", return_value=capacity) as limit,
             ):
                 profile.return_value.supports.return_value = True
-                MiniMaxM3Model._init_m3_agmm(model, config)
-                self.assertTrue(first._fuse_entry_qkv)
-                self.assertFalse(second._fuse_entry_qkv)
+                MiniMaxM3Model._init_m3_qkv_fusion(model, config)
+                self.assertTrue(first._fuse_qkv_norm_quant)
+                self.assertEqual(second._fuse_qkv_norm_quant, not use_sp)
                 self.assertFalse(hasattr(first.self_attn, "agmm_modules"))
                 self.assertFalse(first.self_attn.qkv_proj._buffers)
-                self.assertEqual(limit.call_count, int(budget == 2045))
+                self.assertEqual(limit.call_count, int(use_sp and budget >= 2045))
                 attn = second.self_attn
                 self.assertEqual(hasattr(attn, "agmm_modules"), bind)
                 expected = {"agmm_v3_weight", "agmm_v3_scale"} if bind else set()
@@ -749,19 +755,19 @@ class TestAGMMIntegration(unittest.TestCase):
                 if bind:
                     self.assertEqual(attn.agmm_v3_max_rows, capacity)
 
-    def test_mxfp8_stage_entry(self):
+    def test_mxfp8_full_token_qkv(self):
         x = torch.ones(4, 64, dtype=torch.bfloat16)
         norm, proj = Mock(weight=x[0], variance_epsilon=1e-6), Mock(return_value=(x, None))
         layer = SimpleNamespace(input_layernorm=norm, self_attn=SimpleNamespace(qkv_proj=proj))
         with patch.object(m3, "maybe_fused_rms_norm_quant", return_value=x) as fused:
-            _, residual = MiniMaxM3DecoderLayer._entry_qkv(layer, x, None)
+            _, residual = MiniMaxM3DecoderLayer._fused_norm_qkv(layer, x, None)
         self.assertIs(residual, x)
         torch.testing.assert_close(fused.call_args.args[1], 1.0 + norm.weight)
         proj.assert_called_once_with(x)
 
         updated = x + 1
         with patch.object(m3, "maybe_fused_add_norm_quant", return_value=(x, updated)) as produce:
-            _, residual = MiniMaxM3DecoderLayer._entry_qkv(layer, x, x)
+            _, residual = MiniMaxM3DecoderLayer._fused_norm_qkv(layer, x, x)
         produce.assert_called_once_with(x, x, norm, proj)
         self.assertIs(residual, updated)
 

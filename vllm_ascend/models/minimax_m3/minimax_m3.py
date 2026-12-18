@@ -1443,10 +1443,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    _fuse_entry_qkv = False
+    _fuse_qkv_norm_quant = False
 
-    def _entry_qkv(self, x: torch.Tensor, residual: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
-        """The first local layer receives full tokens, including at a PP boundary."""
+    def _fused_norm_qkv(self, x: torch.Tensor, residual: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse norm and MX quantization for a full-token QKV projection."""
         norm, proj = self.input_layernorm, self.self_attn.qkv_proj
         if residual is None:
             residual = x
@@ -1491,8 +1491,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.self_attn.qkv_proj.output_size_per_partition,
             )
             hidden_states = self.self_attn(positions, hidden_states, precomputed_qkv=qkv)
-        elif not input_is_sequence_parallel and hidden_states.dtype == torch.bfloat16 and self._fuse_entry_qkv:
-            qkv, residual = self._entry_qkv(hidden_states, residual)
+        elif not input_is_sequence_parallel and hidden_states.dtype == torch.bfloat16 and self._fuse_qkv_norm_quant:
+            qkv, residual = self._fused_norm_qkv(hidden_states, residual)
             hidden_states = self.self_attn(positions, hidden_states, precomputed_qkv=qkv)
         else:
             if residual is None:
@@ -1570,7 +1570,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             prefix=f"{prefix}.layers",
         )
 
-        self._init_m3_agmm(vllm_config)
+        self._init_m3_qkv_fusion(vllm_config)
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1581,14 +1581,17 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             make_empty_intermediate_tensors_factory(["hidden_states", "residual"], config.hidden_size),
         )
 
-    def _init_m3_agmm(self, config: VllmConfig) -> None:
-        """Bind AGMM only to eligible packed projections on this pipeline stage."""
-        if not config.parallel_config.use_sequence_parallel_moe or config.lora_config is not None:
+    def _init_m3_qkv_fusion(self, config: VllmConfig) -> None:
+        """Bind local norm-quant fusion or AGMM for eligible packed QKV projections."""
+        if config.lora_config is not None:
             return
         if is_rl_weight_update_enabled(config) or not isinstance(get_offloader(), NoopOffloader):
             return
 
         supports_mx_norm = get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+        use_sp = config.parallel_config.use_sequence_parallel_moe
+        if not use_sp and not supports_mx_norm:
+            return
         if supports_mx_norm:
             if config.model_config.dtype != torch.bfloat16 or not is_fused_add_norm_quant_enabled(kMxfp8Dynamic):
                 return
@@ -1596,7 +1599,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             max_rows = cdiv(config.scheduler_config.max_num_batched_tokens, tp)
             v3_max_rows = None
 
-        # Only the MX path fuses the first local layer, which receives full tokens.
+        # A3 only binds AGMM to sharded inputs.
         start = self.start_layer if supports_mx_norm else self.start_layer + 1
         for index, layer in enumerate(islice(self.layers, start, self.end_layer), start):
             attn = layer.self_attn
@@ -1606,8 +1609,9 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             if supports_mx_norm:
                 if not _is_w8a8_mxfp8_linear(proj):
                     continue
-                if index == self.start_layer:
-                    layer._fuse_entry_qkv = True
+                # Without SP every layer has full tokens. With SP only the PP stage entry does.
+                if not use_sp or index == self.start_layer:
+                    layer._fuse_qkv_norm_quant = True
                     continue
                 if max_rows < _AGMM_V3_MIN_LOCAL_TOKENS or not is_agmm_v3_supported(proj):
                     continue
